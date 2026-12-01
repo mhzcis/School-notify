@@ -12,6 +12,13 @@ import { attachCredentials, credentialsByNationalId, type MoodleCredential } fro
 import type { SectionEvent } from '../lib/sectionEvents';
 import { toAsciiDigits } from '../lib/phone';
 import { matchStudentsByNationalIds, parseNationalIds } from '../lib/nationalIds';
+import {
+  HANDOFF_EVENT,
+  HANDOFF_REASON_LABELS,
+  consumeHandoff,
+  consumeHandoffError,
+  type HandoffPayload,
+} from '../lib/handoff';
 import { duplicateWarningCount, findDuplicateSends, isQuietHours } from '../lib/sendSafety';
 import SecretText from './SecretText';
 import StudentEditDialog from './StudentEditDialog';
@@ -176,6 +183,75 @@ export default function MessageComposer({
 
   // Composer states
   const [campaignTitle, setCampaignTitle] = useState<string>('حملة تواصل مدرسية');
+
+  const selectedStudentIdsRef = useRef<string[]>([]);
+  selectedStudentIdsRef.current = selectedStudentIds;
+  const campaignTitleRef = useRef(campaignTitle);
+  campaignTitleRef.current = campaignTitle;
+
+  type HandoffBannerState = {
+    kind: 'ready' | 'invalid';
+    payload?: HandoffPayload;
+    matchedIds: string[];
+    unknownIds: string[];
+    mismatchCount: number;
+    selectionMode: 'applied' | 'pending';
+    textStatus: 'pending' | 'accepted' | 'dismissed';
+  };
+  const [handoffBanner, setHandoffBanner] = useState<HandoffBannerState | null>(null);
+
+  useEffect(() => {
+    const apply = () => {
+      const payload = consumeHandoff();
+      if (payload) {
+        const result = matchStudentsByNationalIds(students, payload.national_ids);
+        const section = payload.section.trim();
+        const mismatchCount = students.filter(
+          s => result.matchedIds.includes(s.id) && (s.section ?? '').trim() !== section,
+        ).length;
+        const current = selectedStudentIdsRef.current;
+        const currentSet = new Set(current);
+        const same =
+          current.length === result.matchedIds.length && result.matchedIds.every(id => currentSet.has(id));
+        let selectionMode: 'applied' | 'pending' = 'applied';
+        if (current.length === 0) {
+          setTargetType('custom');
+          setSearchTerm('');
+          setSelectedStudentIds(result.matchedIds);
+        } else if (!same) {
+          selectionMode = 'pending';
+        }
+        if (campaignTitleRef.current === 'حملة تواصل مدرسية') {
+          setCampaignTitle(`من تطبيق المودل — ${HANDOFF_REASON_LABELS[payload.reason]}`);
+        }
+        setHandoffBanner({
+          kind: 'ready',
+          payload,
+          matchedIds: result.matchedIds,
+          unknownIds: result.unknownIds,
+          mismatchCount,
+          selectionMode,
+          textStatus: 'pending',
+        });
+        return;
+      }
+      const error = consumeHandoffError();
+      if (error) {
+        setHandoffBanner({
+          kind: 'invalid',
+          matchedIds: [],
+          unknownIds: [],
+          mismatchCount: 0,
+          selectionMode: 'applied',
+          textStatus: 'dismissed',
+        });
+      }
+    };
+    apply();
+    window.addEventListener(HANDOFF_EVENT, apply);
+    return () => window.removeEventListener(HANDOFF_EVENT, apply);
+  }, [students]);
+
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('');
   const [messageContent, setMessageContent] = useState<string>('');
   const [showSetupSteps, setShowSetupSteps] = useState<boolean>(false);
@@ -1490,6 +1566,8 @@ export default function MessageComposer({
                   return (
                     <div
                       key={student.id}
+                      data-student-id={student.id}
+                      data-selected={isChecked ? 'true' : 'false'}
                       onClick={() => handleStudentSelectToggle(student.id)}
                       className={`p-3 text-right flex items-center justify-between gap-3 transition cursor-pointer select-none text-xs hover:bg-slate-50/70 ${
                         isChecked ? 'bg-emerald-50/20 hover:bg-emerald-50/40' : ''
@@ -1554,6 +1632,115 @@ export default function MessageComposer({
 
       {/* Col 2: Action Message Writer (Right 7 cols) */}
       <form onSubmit={handleDispatchCampaign} className="lg:col-span-12 xl:col-span-7 bg-white rounded-2xl border border-slate-100 p-5 shadow-xs flex flex-col justify-between space-y-4" id="campaign-composer-form">
+        {handoffBanner && (
+          <div className="p-3 rounded-xl border border-indigo-200 bg-indigo-50 text-indigo-800 text-xs space-y-2" id="handoff-banner">
+            {handoffBanner.kind === 'invalid' ? (
+              <p>رابط التطبيق غير صالح أو منتهي، لذلك لم يتم تحديد أي طالب.</p>
+            ) : (
+              <>
+                <p>
+                  وصلت قائمة من تطبيق المودل ({HANDOFF_REASON_LABELS[handoffBanner.payload!.reason]}) — شعبة {handoffBanner.payload!.section}. لم يُرسل أي شيء. راجع المستلمين والنص ثم اضغط إرسال وأكّد.
+                </p>
+                <p>
+                  {handoffBanner.selectionMode === 'applied'
+                    ? `تم تحديد (${handoffBanner.matchedIds.length}) طالب مطابق`
+                    : `القائمة تطابق (${handoffBanner.matchedIds.length}) طالب`}
+                  {handoffBanner.unknownIds.length
+                    ? `، و(${handoffBanner.unknownIds.length}) رقم هوية غير موجود`
+                    : ''}
+                  .
+                </p>
+                {handoffBanner.unknownIds.length > 0 && (
+                  <div>
+                    <ul id="handoff-unmatched-ids" className="list-disc pr-5 font-mono text-[11px] space-y-0.5">
+                      {handoffBanner.unknownIds.slice(0, 20).map(id => (
+                        <li key={id}>{id}</li>
+                      ))}
+                    </ul>
+                    {handoffBanner.unknownIds.length > 20 && (
+                      <p>و({handoffBanner.unknownIds.length - 20}) رقم إضافي</p>
+                    )}
+                  </div>
+                )}
+                {handoffBanner.mismatchCount > 0 && (
+                  <p id="handoff-section-mismatch">
+                    {handoffBanner.selectionMode === 'applied'
+                      ? `تنبيه: (${handoffBanner.mismatchCount}) طالب شعبتهم مختلفة عن «${handoffBanner.payload!.section}». ما زالوا محددين — راجعهم قبل الإرسال.`
+                      : `تنبيه: (${handoffBanner.mismatchCount}) طالب شعبتهم مختلفة عن «${handoffBanner.payload!.section}». راجعهم إذا اخترت استبدال أو إضافة التحديد.`}
+                  </p>
+                )}
+                {handoffBanner.selectionMode === 'pending' && (
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      id="handoff-replace-selection"
+                      onClick={() => {
+                        setTargetType('custom');
+                        setSearchTerm('');
+                        setSelectedStudentIds(handoffBanner.matchedIds);
+                        setHandoffBanner(b => (b ? { ...b, selectionMode: 'applied' } : b));
+                      }}
+                      className="px-3 py-1.5 rounded-lg text-[11px] font-bold bg-indigo-600 text-white cursor-pointer"
+                    >
+                      استبدال التحديد
+                    </button>
+                    <button
+                      type="button"
+                      id="handoff-add-selection"
+                      onClick={() => {
+                        setTargetType('custom');
+                        setSearchTerm('');
+                        setSelectedStudentIds(prev => Array.from(new Set([...prev, ...handoffBanner.matchedIds])));
+                        setHandoffBanner(b => (b ? { ...b, selectionMode: 'applied' } : b));
+                      }}
+                      className="px-3 py-1.5 rounded-lg text-[11px] font-bold bg-white border border-indigo-300 text-indigo-800 cursor-pointer"
+                    >
+                      إضافة إلى التحديد الحالي
+                    </button>
+                  </div>
+                )}
+                {handoffBanner.textStatus === 'pending' && (
+                  <div className="space-y-2 pt-1 border-t border-indigo-100">
+                    <p className="font-bold">النص المقترح (لن يُستخدم إلا بعد القبول):</p>
+                    <div id="handoff-suggested-text" className="whitespace-pre-wrap bg-white/70 border border-indigo-100 rounded-lg p-2 text-slate-800">
+                      {handoffBanner.payload!.suggested_text}
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        id="handoff-accept-text"
+                        onClick={() => {
+                          setSelectedTemplateId('');
+                          setMessageContent(handoffBanner.payload!.suggested_text);
+                          setHandoffBanner(b => (b ? { ...b, textStatus: 'accepted' } : b));
+                        }}
+                        className="px-3 py-1.5 rounded-lg text-[11px] font-bold bg-emerald-600 text-white cursor-pointer"
+                      >
+                        قبول النص المقترح
+                      </button>
+                      <button
+                        type="button"
+                        id="handoff-dismiss-text"
+                        onClick={() => setHandoffBanner(b => (b ? { ...b, textStatus: 'dismissed' } : b))}
+                        className="px-3 py-1.5 rounded-lg text-[11px] font-bold bg-white border border-slate-300 text-slate-700 cursor-pointer"
+                      >
+                        تجاهل النص المقترح
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+            <button
+              type="button"
+              id="handoff-dismiss"
+              onClick={() => setHandoffBanner(null)}
+              className="px-3 py-1.5 rounded-lg text-[11px] font-bold text-indigo-800 cursor-pointer"
+            >
+              تجاهل هذه القائمة
+            </button>
+          </div>
+        )}
         {activePrefillTitle && (
           <div className="p-3 rounded-xl border border-indigo-200 bg-indigo-50 text-indigo-800 text-xs" id="prefill-campaign-banner">
             تم تحميل الحملة المجدولة «{activePrefillTitle}». الحملات المجدولة لا تُرسل تلقائياً — راجع المستلمين والنص ثم اضغط إرسال وأكّد.
