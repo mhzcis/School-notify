@@ -39,6 +39,7 @@ import { invokeSmsFunction } from './lib/supabase';
 import { logStatusForState, mergeState } from '../supabase/functions/school-notify-sms-webhook/webhook';
 import type { GatewayLogUpdate } from './lib/repo/types';
 import type { AuthUser } from './auth/authService';
+import { HANDOFF_EVENT, hasPendingHandoff } from './lib/handoff';
 
 // Icons
 import { 
@@ -84,7 +85,7 @@ export default function App({ repo, user, onSignOut, onAuthFailure, checkGateway
   const [suppression, setSuppression] = useState<{ available: boolean; rows: SuppressedPhone[] }>({ available: false, rows: [] });
   const suppressedSet = useMemo(() => suppressionSet(suppression.rows), [suppression.rows]);
   const [themePref, setThemePref] = useState<ThemePref>(() => readTheme());
-  const [activeTab, setActiveTab] = useState<'overview' | 'compose' | 'importer' | 'moodle' | 'templates' | 'scheduler' | 'reports' | 'sms-config' | 'backup' | 'help'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'compose' | 'importer' | 'moodle' | 'templates' | 'scheduler' | 'reports' | 'sms-config' | 'backup' | 'help'>(() => (hasPendingHandoff() ? 'compose' : 'overview'));
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notification, setNotification] = useState<{ message: string; type: 'success' | 'info' | 'error' } | null>(null);
 
@@ -129,6 +130,14 @@ export default function App({ repo, user, onSignOut, onAuthFailure, checkGateway
   const [isRefreshingStatuses, setIsRefreshingStatuses] = useState(false);
   const studentsRef = useRef<Student[]>([]);
   studentsRef.current = students;
+
+  // A Moodle handoff (captured in main.tsx, or later via hashchange) should open the composer.
+  useEffect(() => {
+    const onHandoff = () => setActiveTab('compose');
+    window.addEventListener(HANDOFF_EVENT, onHandoff);
+    return () => window.removeEventListener(HANDOFF_EVENT, onHandoff);
+  }, []);
+
 
   // Connection / gateway status for the sidebar
   const [online, setOnline] = useState<boolean>(() => (typeof navigator === 'undefined' ? true : navigator.onLine !== false));
